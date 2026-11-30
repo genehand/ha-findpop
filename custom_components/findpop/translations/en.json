@@ -1,0 +1,31 @@
+{
+    "config": {
+        "abort": {
+            "already_configured": "Device is already configured"
+        },
+        "error": {
+            "cannot_connect": "Failed to connect",
+            "invalid_response": "The device answered with an unexpected response.",
+            "unknown": "Unexpected error"
+        },
+        "step": {
+            "user": {
+                "data": {
+                    "host": "Host"
+                },
+                "data_description": {
+                    "host": "The IP address or hostname of the curtain light. Set a DHCP reservation on your router so the address does not change."
+                },
+                "description": "Enter the address of your FindPop curtain light."
+            }
+        }
+    },
+    "exceptions": {
+        "cannot_connect": {
+            "message": "Could not reach the FindPop light: {error}"
+        },
+        "invalid_response": {
+            "message": "The FindPop light returned an unexpected response: {error}"
+        }
+    }
+}

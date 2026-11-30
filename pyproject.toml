@@ -1,0 +1,71 @@
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_default_fixture_loop_scope = "function"
+asyncio_mode = "auto"
+# ``syrupy`` and ``pytest_homeassistant_custom_component`` both ship a ``snapshot``
+# fixture, and which one wins is decided by the order pytest registers their
+# setuptools entry points in, which is filesystem order and so differs between
+# machines (macOS picks Home Assistant's, the Linux CI runner picks syrupy's and
+# then looks for ``tests/__snapshots__``). Pin the Home Assistant extension here
+# so snapshot location and serialisation do not depend on plugin load order.
+addopts = [
+  "-p",
+  "pytest_homeassistant_custom_component",
+  "--snapshot-default-extension=pytest_homeassistant_custom_component.syrupy.HomeAssistantSnapshotExtension",
+]
+
+[tool.ruff]
+target-version = "py314"
+line-length = 88
+
+[tool.ruff.lint]
+select = [
+  "ASYNC", # flake8-async
+  "B",     # flake8-bugbear
+  "D",     # pydocstyle
+  "E",     # pycodestyle errors
+  "F",     # pyflakes
+  "I",     # isort
+  "PERF",  # perflint
+  "PL",    # pylint
+  "PT",    # flake8-pytest-style
+  "RUF",   # ruff specific
+  "SIM",   # flake8-simplify
+  "UP",    # pyupgrade
+  "W",     # pycodestyle warnings
+]
+ignore = [
+  "D203",    # conflicts with D211
+  "D213",    # conflicts with D212
+  "PLR0913", # many arguments: the protocol simply has many
+  "PLR2004", # magic values are inherent to a wire protocol
+  "RUF012",  # Mutable class attributes should be annotated with typing.ClassVar
+]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.ruff.lint.isort]
+force-sort-within-sections = true
+known-first-party = ["custom_components", "homeassistant"]
+combine-as-imports = true
+split-on-trailing-comma = false
+
+[tool.mypy]
+python_version = "3.14"
+strict = true
+warn_unreachable = true
+enable_error_code = [
+  "deprecated",
+  "explicit-override",
+  "ignore-without-code",
+  "redundant-self",
+  "truthy-iterable",
+]
+
+# The test harness pins Home Assistant to the oldest release in ``hacs.json``. That
+# release re-exported the light attributes without ``__all__``, which strict mode
+# reads as "not exported"; the imports are the ones core uses.
+[[tool.mypy.overrides]]
+module = "homeassistant.components.light"
+implicit_reexport = true

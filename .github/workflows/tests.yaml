@@ -1,0 +1,48 @@
+name: Tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: Lint and types
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v7
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+      - name: Install the tooling
+        run: python -m pip install ruff mypy -r requirements_test.txt
+      - name: Ruff format
+        run: ruff format --check custom_components tests
+      - name: Ruff check
+        run: ruff check custom_components tests
+      - name: mypy
+        run: mypy custom_components/findpop
+
+  pytest:
+    name: Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v7
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+      - name: Install the test requirements
+        run: python -m pip install -r requirements_test.txt pytest-cov
+      - name: Run the tests
+        run: >-
+          pytest -q
+          --cov=custom_components.findpop
+          --cov-report=term-missing
+          --cov-fail-under=100
