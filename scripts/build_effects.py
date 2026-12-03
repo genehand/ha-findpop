@@ -1,14 +1,23 @@
-"""Regenerate ``custom_components/findpop/effects.json``.
+"""Download the vendor's *cloud* effect catalogue into a standalone JSON file.
 
-The FindPop app ships its effects as data, not as firmware: each one is a frame
-container (1-bit masks or RGB24 planes) plus, for masks, a colour slot list. This
-script pulls the vendor's public pattern catalogue, keeps the entries that fit the
-CL441 curtain (21x21), and writes them into the integration so the ``light`` platform
-can offer them without touching the network at runtime.
+This is the **optional** half of the effects story. The catalogue the integration
+ships is the app's built-in library, which those effects are not: the cloud set is
+what the app only offers after you download an effect, and its previews are thumbnails
+(44 frames where the app plays 368).
+
+Two things make it a second-class citizen here:
+
+* the previews are not what the app plays, so a replay is close but not identical;
+* four catalogue entries carry no frame container at all (their payload is the
+  undecoded ``param.dl``), so they are skipped.
 
 Usage::
 
     python scripts/build_effects.py [--catalogue URL] [--out PATH]
+
+The default output is ``scripts/downloaded_effects.json`` — a fixture, not something
+the integration loads. Point ``--out`` at
+``custom_components/findpop/effects.json`` to swap the shipped catalogue over.
 
 Only ``zlib``/``base64``/``json``/``urllib`` are used, so it runs with the system
 Python and no venv. Re-run it only when the vendor bumps the catalogue; the output is
@@ -28,12 +37,12 @@ import zlib
 CATALOGUE_URL = "https://cloud2.findpop.net/source.json"
 #: The vendor's CDN answers 403 to urllib's default agent, so identify as a plain client.
 USER_AGENT = "Mozilla/5.0 (compatible; ha-findpop build_effects)"
-OUT_PATH = (
-    Path(__file__).resolve().parent.parent
-    / "custom_components"
-    / "findpop"
-    / "effects.json"
-)
+#: Where this script writes by default. It is deliberately *not* the shipped
+#: catalogue: the integration vendors the app's **bundled** library
+#: (``scripts/build_bundled_effects.py``) and the downloadable cloud set is a separate,
+#: smaller one. Pass ``--out custom_components/findpop/effects.json`` to replace the
+#: shipped file with this one on purpose.
+OUT_PATH = Path(__file__).resolve().parent / "downloaded_effects.json"
 
 #: The panel the vendored effects fit, in LEDs per row and column.
 PANEL_WIDTH = 21
@@ -53,12 +62,26 @@ FRAME_BYTES = {KIND_MASK: (PANEL_LEDS + 7) // 8, KIND_RGB: PANEL_LEDS * 3}
 MAX_BODY_BYTES = 204_800
 BODY_OVERHEAD_BYTES = 512
 
-#: The vendor app streams one frame per request at roughly 90-110 ms (its Christmas
-#: takes ~4 s for 44 frames), while a pre-buffered animation runs on the device's own
-#: ~45 ms clock. Repeating each frame twice therefore reproduces the app's pacing in a
-#: single packet. Repeats are real frames, so the longest RGB24 effects keep one: see
-#: :func:`_frame_repeat`.
-APP_FRAME_REPEAT = 2
+#: Types 1 and 5 store the frame count in a single header byte, so a container cannot
+#: describe more than 255 frames; the library refuses to build one that claims more.
+MAX_FRAMES = 0xFF
+
+#: Frames are paced by the container's third byte, the vendor's own frame hold (roughly
+#: 23 ms per unit), so the catalogue's value is vendored verbatim and nothing is
+#: repeated on the wire. The field stays in ``effects.json`` so a future effect can be
+#: stretched without regenerating the containers.
+FRAME_REPEAT = 1
+
+#: Hold overrides, for effects the app does not play at the rate the asset asks for.
+#:
+#: The vendor authors a hold per effect (2 for most, 4 for CountDown) and the catalogue
+#: carries it, but the app does not always send that byte: Christmas plays at about
+#: twice the vendored rate on the strip, i.e. the app hands the device a hold of 4.
+#: A/B'd on the CL441 (fw 2.1.13) against the app: hold 2 is ~2.4 s per 44-frame loop,
+#: hold 4 is ~4.1 s and matches. Keys are the catalogue's own effect names. Check any
+#: other suspect effect the same way (``../findpop-rea/rgb_timing_probe.py <name> 2|4``)
+#: rather than guessing here.
+APP_FRAME_HOLDS: dict[str, int] = {"Christmas": 4}
 KIND_NAME = {KIND_MASK: "mask", KIND_RGB: "rgb"}
 #: First bytes that mark a base64 payload as a container, not a compressed body:
 #: 1 = masks, 3 = graffiti canvas, 5 = RGB24.
@@ -74,6 +97,7 @@ class Effect:
     colors: list[object] | None
     container: bytes
     frame_repeat: int
+    frame_hold: int
 
 
 def _decode_container(blob: str) -> bytes | None:
@@ -92,22 +116,10 @@ def _decode_container(blob: str) -> bytes | None:
         return None
 
 
-def _body_bytes(kind: int, frames: int, repeat: int = 1) -> int:
+def _body_bytes(kind: int, frames: int) -> int:
     """Return roughly the ``/setD?`` body size an effect costs on the wire."""
-    container = 3 + frames * repeat * FRAME_BYTES[kind]
+    container = 3 + frames * FRAME_REPEAT * FRAME_BYTES[kind]
     return (container + 2) // 3 * 4 + BODY_OVERHEAD_BYTES
-
-
-def _frame_repeat(kind: int, frames: int) -> int:
-    """Return how many times to repeat each frame, honestly.
-
-    Twice matches the app, but only while the packet still fits: a body over
-    :data:`MAX_BODY_BYTES` is dropped with ``200 OK``, which would leave the effect
-    silently dead rather than merely fast.
-    """
-    if _body_bytes(kind, frames, APP_FRAME_REPEAT) <= MAX_BODY_BYTES:
-        return APP_FRAME_REPEAT
-    return 1
 
 
 def _colors(entry: dict[str, object]) -> list[object] | None:
@@ -130,8 +142,9 @@ def _effect(entry: dict[str, object]) -> Effect | None:
     """Return the effect a catalogue entry describes, or ``None`` if it is unusable.
 
     An effect needs exactly one frame container of a type the library sends, sized for
-    a 21x21 panel and small enough that the device accepts the packet. Multi-plane entries are skipped: the device renders one plane
-    container per effect, and stacking several in one packet has not been verified.
+    a 21x21 panel and small enough that the device accepts the packet. Multi-plane
+    entries are skipped: the device renders one plane container per effect, and
+    stacking several in one packet has not been verified.
     """
     requirements = entry.get("requirements")
     if not isinstance(requirements, dict):
@@ -153,18 +166,20 @@ def _effect(entry: dict[str, object]) -> Effect | None:
         return None
     kind = container[0]
     frames = container[1]
-    if kind not in FRAME_BYTES or not 1 <= frames <= 0xFF:
+    if kind not in FRAME_BYTES or not 1 <= frames <= MAX_FRAMES:
         return None
     if len(container) != 3 + frames * FRAME_BYTES[kind]:
         return None
     if _body_bytes(kind, frames) > MAX_BODY_BYTES:
         return None
+    name = str(entry["name"])
     return Effect(
-        name=str(entry["name"]),
+        name=name,
         kind=KIND_NAME[kind],
         colors=_colors(entry) if kind == KIND_MASK else None,
         container=container,
-        frame_repeat=_frame_repeat(kind, frames),
+        frame_repeat=FRAME_REPEAT,
+        frame_hold=APP_FRAME_HOLDS.get(name, container[2]),
     )
 
 
@@ -178,7 +193,14 @@ def _unique(effects: list[Effect]) -> list[Effect]:
         if seen[name] > 1:
             name = f"{name} {seen[effect.name]}"
         unique.append(
-            Effect(name, effect.kind, effect.colors, effect.container, effect.frame_repeat)
+            Effect(
+                name,
+                effect.kind,
+                effect.colors,
+                effect.container,
+                effect.frame_repeat,
+                effect.frame_hold,
+            )
         )
     return unique
 
@@ -194,7 +216,9 @@ def build(catalogue: list[dict[str, object]]) -> dict[str, object]:
                 "name": effect.name,
                 "kind": effect.kind,
                 "colors": effect.colors,
+                "template": None,  # cloud previews carry no colour program
                 "frame_repeat": effect.frame_repeat,
+                "frame_hold": effect.frame_hold,
                 "frames": base64.b85encode(zlib.compress(effect.container, 9)).decode(
                     "ascii"
                 ),

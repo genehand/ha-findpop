@@ -1,6 +1,6 @@
 """Test the FindPop light platform."""
 
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 from aiofindpop import FindPopConnectionError
 import pytest
@@ -10,6 +10,7 @@ from pytest_homeassistant_custom_component.common import (
 )
 from syrupy.assertion import SnapshotAssertion
 
+from custom_components.findpop.effects import RgbEffect
 from homeassistant.components.light import (
     ATTR_BRIGHTNESS,
     ATTR_EFFECT,
@@ -249,31 +250,58 @@ async def test_mask_effect(
 
     mock_findpop.async_set_masks.assert_awaited_once()
     frames = mock_findpop.async_set_masks.await_args.args[0]
-    colors = mock_findpop.async_set_masks.await_args.kwargs["colors"]
-    assert mock_findpop.async_set_masks.await_args.kwargs["frame_repeat"] == 2
-    assert len(frames) == 43
+    kwargs = mock_findpop.async_set_masks.await_args.kwargs
+    assert kwargs["frame_repeat"] == 1
+    assert kwargs["frame_hold"] == 2
+    assert kwargs["template"] is not None
+    assert len(frames) == 36
     assert all(0 <= led < 441 for frame in frames for led in frame)
-    assert colors == [[[[0, [0, 1]]], "#00ffff", 0]]
+    assert kwargs["colors"] is None  # bundled effects colour via the template
     mock_findpop.async_set_pixels.assert_not_awaited()
     mock_findpop.async_turn_on.assert_not_awaited()
     assert hass.states.get(ENTITY_ID).attributes[ATTR_EFFECT] == "Ghost"
 
 
 @pytest.mark.usefixtures("mock_findpop")
-async def test_rgb_effect(
+async def test_color_program_reaches_the_device(
     hass: HomeAssistant, mock_findpop: MagicMock, mock_config_entry: MockConfigEntry
 ) -> None:
-    """Test an RGB24 effect is pushed as pixel frames."""
+    """Test an effect's own colour template is passed through, not the flat one.
+
+    The bundled effects animate their colour with a device-side program in ``c``; the
+    library would otherwise send its solid-colour template and every effect would play
+    in one colour.
+    """
     await _async_setup(hass, mock_config_entry)
     await _async_play_effect(hass, mock_findpop, "Christmas")
 
-    mock_findpop.async_set_pixels.assert_awaited_once()
-    frames = mock_findpop.async_set_pixels.await_args.args[0]
-    assert mock_findpop.async_set_pixels.await_args.kwargs["frame_repeat"] == 2
-    assert len(frames) == 44
-    assert all(len(frame) == 441 * 3 for frame in frames)
-    mock_findpop.async_set_masks.assert_not_awaited()
+    mock_findpop.async_set_masks.assert_awaited_once()
+    kwargs = mock_findpop.async_set_masks.await_args.kwargs
+    assert kwargs["template"] is not None
+    assert kwargs["template"].startswith("bit")
+    assert kwargs["frame_hold"] == 2
+    # A still asset (the tree silhouette) is one frame; its program animates it.
+    assert len(mock_findpop.async_set_masks.await_args.args[0]) == 1
+    mock_findpop.async_set_pixels.assert_not_awaited()
     assert hass.states.get(ENTITY_ID).attributes[ATTR_EFFECT] == "Christmas"
+
+
+@pytest.mark.usefixtures("mock_findpop")
+async def test_effect_keeps_its_own_pacing(
+    hass: HomeAssistant, mock_findpop: MagicMock, mock_config_entry: MockConfigEntry
+) -> None:
+    """Test the vendor's frame count and hold are replayed unchanged.
+
+    CountDown is the reference the app was matched against: 108 bundled frames at hold
+    2, a ~5 s loop.
+    """
+    await _async_setup(hass, mock_config_entry)
+    await _async_play_effect(hass, mock_findpop, "CountDown")
+
+    mock_findpop.async_set_masks.assert_awaited_once()
+    frames = mock_findpop.async_set_masks.await_args.args[0]
+    assert len(frames) == 108
+    assert mock_findpop.async_set_masks.await_args.kwargs["frame_hold"] == 2
 
 
 @pytest.mark.usefixtures("mock_findpop")
@@ -353,3 +381,24 @@ async def test_turn_off_stops_the_effect(
     mock_findpop.async_cancel_effect.assert_awaited_once()
     mock_findpop.async_turn_off.assert_awaited_once()
     assert hass.states.get(ENTITY_ID).attributes[ATTR_EFFECT] is None
+
+
+@pytest.mark.usefixtures("mock_findpop")
+async def test_rgb_effect_is_pushed_as_pixels(
+    hass: HomeAssistant, mock_findpop: MagicMock, mock_config_entry: MockConfigEntry
+) -> None:
+    """Test an RGB24 effect takes the pixel path, with its own colours.
+
+    The bundled library is all masks, but the downloadable catalogue ships RGB24
+    effects, so the pixel path stays supported end to end.
+    """
+    rgb = RgbEffect(name="RgbThing", frames=(bytes(441 * 3),), template="bitAAAA==")
+    with patch("custom_components.findpop.light.load_effects", return_value=(rgb,)):
+        await _async_setup(hass, mock_config_entry)
+        await _async_play_effect(hass, mock_findpop, "RgbThing")
+
+    mock_findpop.async_set_pixels.assert_awaited_once()
+    kwargs = mock_findpop.async_set_pixels.await_args.kwargs
+    assert kwargs["template"] == "bitAAAA=="
+    assert kwargs["frame_hold"] == 2
+    mock_findpop.async_set_masks.assert_not_awaited()

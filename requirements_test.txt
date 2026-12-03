@@ -1,5 +1,5 @@
 # The test harness for a custom integration: this pins the Home Assistant version
 # that the tests run against. Raise both the pin here and ``homeassistant`` in
 # ``hacs.json`` when the integration needs a newer release.
-aiofindpop==0.2.1
+aiofindpop==0.4.0
 pytest-homeassistant-custom-component==0.13.375

@@ -8,3 +8,6 @@ __pycache__/
 coverage.xml
 htmlcov/
 uv.lock
+
+# Optional download of the vendor cloud catalogue (scripts/build_effects.py).
+scripts/downloaded_effects.json

@@ -140,11 +140,18 @@ class FindPopLight(FindPopEntity, LightEntity):
         """Push an effect's frames to the device."""
         if isinstance(effect, MaskEffect):
             await self._device.async_set_masks(
-                effect.frames, colors=effect.colors, frame_repeat=effect.frame_repeat
+                effect.frames,
+                colors=effect.colors,
+                frame_repeat=effect.frame_repeat,
+                frame_hold=effect.frame_hold,
+                template=effect.template,
             )
         else:
             await self._device.async_set_pixels(
-                effect.frames, frame_repeat=effect.frame_repeat
+                effect.frames,
+                frame_repeat=effect.frame_repeat,
+                frame_hold=effect.frame_hold,
+                template=effect.template,
             )
 
     @override

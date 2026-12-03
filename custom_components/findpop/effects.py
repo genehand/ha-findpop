@@ -9,11 +9,13 @@ here are the app's own example effects, baked in.
 pattern catalogue and holds, per effect, one frame container: 1-bit masks plus a colour
 slot list (the cheap form), or RGB24 planes that carry their own colour.
 
-Each effect also carries a ``frame_repeat``. The vendor app streams a frame every
-90-110 ms, while a pre-buffered animation runs at the device's own ~45 ms per frame, so
-repeating each frame twice is what makes a replay match the app's pacing. Repeats are
-real frames on the wire, so the two longest RGB24 effects keep a repeat of one rather
-than exceed the 200 KiB body the device accepts.
+Each effect also carries the container's ``frame_hold``, the vendor's own pacing byte:
+the device waits roughly 23 ms per unit between frames, so a hold of 2 plays at ~50 ms
+per frame and 4 at ~95 ms. It is vendored verbatim rather than invented, which is why
+``frame_repeat`` is 1 for every effect: repeating frames costs the container's 255-frame
+budget and the 200 KiB body the device accepts, and the hold stretches the same frames
+for free. The field stays so an individual effect can still be stretched if its own
+pacing ever needs it.
 """
 
 from __future__ import annotations
@@ -25,6 +27,8 @@ import json
 from pathlib import Path
 from typing import Any, Final
 import zlib
+
+from aiofindpop.const import DEFAULT_FRAME_HOLD
 
 EFFECTS_PATH: Final = Path(__file__).with_name("effects.json")
 
@@ -39,24 +43,36 @@ _MASK: Final = "mask"
 class MaskEffect:
     """A 1-bit mask animation.
 
-    ``frames`` holds the LED indices lit in each frame, and the device takes the colour
-    from ``colors``, the app's slot list; ``None`` leaves the library's white default.
-    ``frame_repeat`` is how many device frame intervals each frame is held for.
+    ``frames`` holds the LED indices lit in each frame. ``colors`` is the app's colour
+    slot list and ``template`` its device-side colour program (``6e 2b 55 ...``): the
+    template animates the colour, which a slot list alone cannot do -- that is how the
+    vendor's CountDown changes colour per number. ``None`` for either falls back to the
+    library's white slot and its flat colour template.
+    ``frame_hold`` is the effect's pacing byte (roughly 23 ms per unit between frames)
+    and ``frame_repeat`` is how many device frame intervals each frame is held for.
     """
 
     name: str
     colors: list[Any] | None
     frames: tuple[frozenset[int], ...]
     frame_repeat: int = 1
+    frame_hold: int = DEFAULT_FRAME_HOLD
+    template: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class RgbEffect:
-    """An RGB24 animation: 441 pixels of ``r, g, b`` per frame, from the top left."""
+    """An RGB24 animation: 441 pixels of ``r, g, b`` per frame, from the top left.
+
+    ``template`` is the device-side colour program when the effect carries one; RGB24
+    frames normally carry their own colour, so it is usually ``None``.
+    """
 
     name: str
     frames: tuple[bytes, ...]
     frame_repeat: int = 1
+    frame_hold: int = DEFAULT_FRAME_HOLD
+    template: str | None = None
 
 
 type FindPopEffect = MaskEffect | RgbEffect
@@ -100,6 +116,8 @@ def load_effects() -> tuple[FindPopEffect, ...]:
     for entry in payload["effects"]:
         container = zlib.decompress(base64.b85decode(entry["frames"]))
         repeat = int(entry["frame_repeat"])
+        hold = int(entry["frame_hold"])
+        template = entry["template"]
         if entry["kind"] == _MASK:
             effects.append(
                 MaskEffect(
@@ -107,6 +125,8 @@ def load_effects() -> tuple[FindPopEffect, ...]:
                     colors=entry["colors"],
                     frames=_mask_frames(container),
                     frame_repeat=repeat,
+                    frame_hold=hold,
+                    template=template,
                 )
             )
         else:
@@ -115,6 +135,8 @@ def load_effects() -> tuple[FindPopEffect, ...]:
                     name=entry["name"],
                     frames=_rgb_frames(container),
                     frame_repeat=repeat,
+                    frame_hold=hold,
+                    template=template,
                 )
             )
     return tuple(effects)

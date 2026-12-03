@@ -47,23 +47,29 @@ the strip actually paint.
 
 The device is a frame sink, not an effect engine: it has no effect list to read back
 and its only built-in patterns are addressed by an opaque index. So the effects the
-`light` offers are the vendor app's own example effects, vendored in
-`custom_components/findpop/effects.json` — 17 of them, drawn for the 21x21 CL441
-curtain. On a device that reports a different LED count the effect list is withheld,
-because a mask of the wrong size would light the wrong LEDs.
+`light` offers are the FINDPOP app's built-in library, vendored in
+`custom_components/findpop/effects.json` — **103 effects**, downscaled to the 21x21
+CL441 curtain. On a device that reports a different LED count the effect list is
+withheld, because a mask of the wrong size would light the wrong LEDs.
+
+Each effect is a 1-bit mask animation *plus* a device-side colour program: the masks
+give the shapes, and the program (the `c` field of the packet) animates the colour.
+That pairing is why CountDown counts down in changing colours instead of painting one
+flat hue.
 
 Selecting an effect pushes its whole animation as one `/setD?` packet — 1-bit masks
 with a colour slot list (56 bytes per frame), or RGB24 frames (1323 bytes each). The
-device paces frames itself at roughly **45 ms per frame** and repeats them forever;
-neither `ns` nor `dl` changes that, and masks and RGB24 frames run at the same rate
-(measured on fw 2.1.13: a 44-frame RGB24 loop and a 21-frame mask sweep both take
-about a second).
+device loops it forever and takes its pace from the container's third byte, the
+**frame hold**, at roughly 23 ms per unit: a hold of 2 is about 50 ms per frame and 4
+about 95 ms, for both mask and RGB24 frames (measured on fw 2.1.13). Neither `ns` nor
+`dl` changes that.
 
-The vendor app gets ~90 ms per frame by streaming one frame per request, so each
-vendored effect sends every frame **twice** (`frame_repeat=2`) and matches that pacing
-in a single packet — Christmas is 44 frames but 88 sent, about 4 s per loop. Repeats
-are real frames on the wire, so the two longest RGB24 effects (Duck, Frog) keep one
-and therefore play about twice as fast as the app.
+Each vendored effect keeps the frame count and hold the app plays it with, so it
+replays at the app's speed: CountDown is 108 frames at hold 2, about 5 seconds per
+loop. Nothing is repeated on the wire (`frame_repeat` is 1 everywhere), because a
+repeat costs the container's 255-frame count and the 200 KiB body while the hold
+stretches the same frames for free. An effect with more than 255 frames is subsampled
+with a compensating hold, which keeps the duration.
 
 - **Brightness works on top of an effect** — the device dims frames.
 - **A color command stops the effect**: the integration cancels it first, since the
@@ -75,14 +81,26 @@ and therefore play about twice as fast as the app.
   `hexColor`, an RGB one leaves it empty), so after a restart — or after the vendor
   app changes anything — Home Assistant shows no effect until you pick one again.
 
-`effects.json` is generated from the vendor's public pattern catalogue
-(`https://cloud2.findpop.net/source.json`) by `scripts/build_effects.py`, which keeps
-the 21x21 entries that carry exactly one frame container of a type the device renders.
-Re-run it to refresh:
+`effects.json` is generated from the app's own library, which ships inside the vendor
+bundle: `scripts/build_bundled_effects.py` reads the effect literals out of `out.js`
+(the Hermes bundle extracted from the APK), keeps the square assets, area-averages
+40x40 and 30x30 ones down to 21x21, and carries each effect's hold and colour program:
 
 ```bash
-python3 scripts/build_effects.py            # fetch and rewrite effects.json
-python3 scripts/build_effects.py --catalogue source.json   # rerun offline
+python3 scripts/build_bundled_effects.py            # ../findpop-rea/out.js -> effects.json
+python3 scripts/build_bundled_effects.py --bundle /path/to/out.js
+```
+
+`scripts/build_effects.py` is the optional half: it downloads the vendor's *cloud*
+catalogue (`https://cloud2.findpop.net/source.json`), which is a separate, smaller set
+(17 effects, 21x21) that the app only offers after you download an effect. Those are
+previews rather than the full-rate assets, so they replay close to — not identical to —
+the app, and they carry no colour program. It writes `scripts/downloaded_effects.json`
+by default; point `--out` at the shipped file to use that set instead:
+
+```bash
+python3 scripts/build_effects.py                          # fetch the cloud catalogue
+python3 scripts/build_effects.py --out custom_components/findpop/effects.json
 ```
 
 ## Troubleshooting
@@ -102,12 +120,14 @@ python3 scripts/build_effects.py --catalogue source.json   # rerun offline
 
 - The light reports no color while an RGB effect runs, so `rgb_color` is empty then;
   a mask effect reports its slot color instead. Neither says which effect is playing.
-- Effects cannot run faster than the device's own frame rate (~45 ms per frame), and
-  the firmware ignores the per-frame timing fields, so speed is not adjustable.
+- Effects cannot run faster than the device's own frame rate (~50 ms per frame at the
+  vendored hold of 2), and the firmware ignores the per-frame timing fields, so speed
+  is not adjustable from Home Assistant.
 - A `POST /kbd` body over **200 KiB** is dropped with a `200 OK` and nothing happens.
-  At 1323 bytes per frame that caps an RGB24 effect at about 115 frames, which is why
-  stretching one with `frame_repeat` can push it over the edge and silently do
-  nothing. The vendored effects are checked against the limit by their generator.
+  At 1323 bytes per frame that caps an RGB24 effect at about 115 frames. A frame
+  container also counts its frames in a single byte, so no effect can send more than
+  **255 frames**. The vendored effects are checked against both limits by their
+  generator, and none of them repeats frames, so neither limit is close.
 - Mask effects take their colour from a slot whose row set covers the panel, like the
   colour path (`[0, 1, 2]`). With a narrower slot the device falls back to its own
   palette, so the app's own masks animate through colours its data does not name.
@@ -119,20 +139,16 @@ python3 scripts/build_effects.py --catalogue source.json   # rerun offline
 
 ## Requirements
 
-- Home Assistant **2026.10.0** or newer. The config flow
-  uses [probatio](https://pypi.org/project/probatio/), which Home Assistant bundles
-  since that release.
+- Home Assistant **2026.10.0** or newer.
 
 ## Development
-
-The repository is the source of truth: the integration, its tests, and its brand
-images all live here.
 
 | Path | Contents |
 |---|---|
 | `custom_components/findpop/` | The integration, exactly what the Marketplace installs |
 | `custom_components/findpop/effects.json` | The vendored effect catalogue, generated — do not edit by hand |
-| `scripts/build_effects.py` | Regenerates `effects.json` from the vendor's pattern catalogue |
+| `scripts/build_bundled_effects.py` | Regenerates `effects.json` from the app's bundled library |
+| `scripts/build_effects.py` | Regenerates `effects.json` from the downloadable cloud catalogue |
 | `tests/` | The test suite, run against Home Assistant through `pytest-homeassistant-custom-component` |
 | `scripts/brand_images.py` | Regenerates `custom_components/findpop/brand/` |
 | `.github/workflows/` | hassfest, the HACS action, ruff, mypy, and the tests |
