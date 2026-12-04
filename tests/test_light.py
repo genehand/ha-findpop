@@ -10,7 +10,7 @@ from pytest_homeassistant_custom_component.common import (
 )
 from syrupy.assertion import SnapshotAssertion
 
-from custom_components.findpop.effects import RgbEffect
+from custom_components.findpop.effects import FindPopEffect, MaskLayer, RgbLayer
 from homeassistant.components.light import (
     ATTR_BRIGHTNESS,
     ATTR_EFFECT,
@@ -244,19 +244,22 @@ async def test_effect_on_other_panel_is_not_offered(
 async def test_mask_effect(
     hass: HomeAssistant, mock_findpop: MagicMock, mock_config_entry: MockConfigEntry
 ) -> None:
-    """Test a mask effect is pushed as LED indices plus its colour slots."""
+    """Test a mask effect is pushed as one 1-bit container per layer."""
     await _async_setup(hass, mock_config_entry)
     await _async_play_effect(hass, mock_findpop, "Ghost")
 
-    mock_findpop.async_set_masks.assert_awaited_once()
-    frames = mock_findpop.async_set_masks.await_args.args[0]
-    kwargs = mock_findpop.async_set_masks.await_args.kwargs
-    assert kwargs["frame_repeat"] == 1
-    assert kwargs["frame_hold"] == 2
-    assert kwargs["template"] is not None
-    assert len(frames) == 36
-    assert all(0 <= led < 441 for frame in frames for led in frame)
-    assert kwargs["colors"] is None  # bundled effects colour via the template
+    mock_findpop.async_set_layers.assert_awaited_once()
+    containers = mock_findpop.async_set_layers.await_args.args[0]
+    kwargs = mock_findpop.async_set_layers.await_args.kwargs
+    # Ghost is a three layer stack: each layer is its own type 1 container.
+    assert len(containers) == 3
+    assert all(container[:3] == bytes([1, 44, 2]) for container in containers)
+    assert all(len(container) == 3 + 44 * 56 for container in containers)
+    assert kwargs["colors"] == []  # an empty slot list lets the programs paint
+    assert kwargs["color_slots"] is True
+    assert isinstance(kwargs["template"], list)
+    assert len(kwargs["template"]) == 3
+    mock_findpop.async_set_masks.assert_not_awaited()
     mock_findpop.async_set_pixels.assert_not_awaited()
     mock_findpop.async_turn_on.assert_not_awaited()
     assert hass.states.get(ENTITY_ID).attributes[ATTR_EFFECT] == "Ghost"
@@ -275,14 +278,13 @@ async def test_color_program_reaches_the_device(
     await _async_setup(hass, mock_config_entry)
     await _async_play_effect(hass, mock_findpop, "Christmas")
 
-    mock_findpop.async_set_masks.assert_awaited_once()
-    kwargs = mock_findpop.async_set_masks.await_args.kwargs
+    mock_findpop.async_set_layers.assert_awaited_once()
+    kwargs = mock_findpop.async_set_layers.await_args.kwargs
     assert kwargs["template"] is not None
     assert kwargs["template"].startswith("bit")
-    assert kwargs["frame_hold"] == 2
     # A still asset (the tree silhouette) is one frame; its program animates it.
-    assert len(mock_findpop.async_set_masks.await_args.args[0]) == 1
-    mock_findpop.async_set_pixels.assert_not_awaited()
+    container = mock_findpop.async_set_layers.await_args.args[0][0]
+    assert container[:3] == bytes([1, 1, 2])
     assert hass.states.get(ENTITY_ID).attributes[ATTR_EFFECT] == "Christmas"
 
 
@@ -298,10 +300,9 @@ async def test_effect_keeps_its_own_pacing(
     await _async_setup(hass, mock_config_entry)
     await _async_play_effect(hass, mock_findpop, "CountDown")
 
-    mock_findpop.async_set_masks.assert_awaited_once()
-    frames = mock_findpop.async_set_masks.await_args.args[0]
-    assert len(frames) == 108
-    assert mock_findpop.async_set_masks.await_args.kwargs["frame_hold"] == 2
+    mock_findpop.async_set_layers.assert_awaited_once()
+    container = mock_findpop.async_set_layers.await_args.args[0][0]
+    assert container[:3] == bytes([1, 108, 2])
 
 
 @pytest.mark.usefixtures("mock_findpop")
@@ -316,7 +317,7 @@ async def test_unknown_effect_is_ignored(
     await _async_play_effect(hass, mock_findpop, "Nope")
 
     assert "Unknown FindPop effect: Nope" in caplog.text
-    mock_findpop.async_set_masks.assert_not_awaited()
+    mock_findpop.async_set_layers.assert_not_awaited()
     mock_findpop.async_set_pixels.assert_not_awaited()
     assert hass.states.get(ENTITY_ID).attributes[ATTR_EFFECT] is None
 
@@ -389,16 +390,53 @@ async def test_rgb_effect_is_pushed_as_pixels(
 ) -> None:
     """Test an RGB24 effect takes the pixel path, with its own colours.
 
-    The bundled library is all masks, but the downloadable catalogue ships RGB24
-    effects, so the pixel path stays supported end to end.
+    RGB24 layers carry their colour per pixel, so they get a type 5 container and no
+    colour slot wrapper at all: a slot colour can race the frames.
     """
-    rgb = RgbEffect(name="RgbThing", frames=(bytes(441 * 3),), template="bitAAAA==")
+    rgb = FindPopEffect(
+        name="RgbThing",
+        layers=(RgbLayer(frames=(bytes(441 * 3),), frame_hold=4),),
+        templates=("bitAAAA==",),
+    )
     with patch("custom_components.findpop.light.load_effects", return_value=(rgb,)):
         await _async_setup(hass, mock_config_entry)
         await _async_play_effect(hass, mock_findpop, "RgbThing")
 
-    mock_findpop.async_set_pixels.assert_awaited_once()
-    kwargs = mock_findpop.async_set_pixels.await_args.kwargs
+    mock_findpop.async_set_layers.assert_awaited_once()
+    containers = mock_findpop.async_set_layers.await_args.args[0]
+    kwargs = mock_findpop.async_set_layers.await_args.kwargs
+    assert containers[0][:3] == bytes([5, 1, 4])
     assert kwargs["template"] == "bitAAAA=="
-    assert kwargs["frame_hold"] == 2
+    assert kwargs["color_slots"] is False
+    assert kwargs["colors"] is None
     mock_findpop.async_set_masks.assert_not_awaited()
+    mock_findpop.async_set_pixels.assert_not_awaited()
+
+
+@pytest.mark.usefixtures("mock_findpop")
+async def test_mixed_stack_keeps_the_slot_wrapper(
+    hass: HomeAssistant, mock_findpop: MagicMock, mock_config_entry: MockConfigEntry
+) -> None:
+    """Test a stack of a mask layer and an RGB24 layer still asks for slots.
+
+    The mask layer needs the ``e`` wrapper (empty, so the programs paint) while the
+    RGB24 layer ignores it, so the packet carries it whenever any layer is a mask.
+    """
+    mixed = FindPopEffect(
+        name="Mixed",
+        layers=(
+            MaskLayer(frames=(frozenset({0}),), frame_hold=2),
+            RgbLayer(frames=(bytes(441 * 3),), frame_hold=2),
+        ),
+        templates=("bitAAAA==", "bitBBBB=="),
+    )
+    with patch("custom_components.findpop.light.load_effects", return_value=(mixed,)):
+        await _async_setup(hass, mock_config_entry)
+        await _async_play_effect(hass, mock_findpop, "Mixed")
+
+    containers = mock_findpop.async_set_layers.await_args.args[0]
+    kwargs = mock_findpop.async_set_layers.await_args.kwargs
+    assert [container[0] for container in containers] == [1, 5]
+    assert kwargs["colors"] == []
+    assert kwargs["color_slots"] is True
+    assert kwargs["template"] == ["bitAAAA==", "bitBBBB=="]

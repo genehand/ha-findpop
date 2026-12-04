@@ -68,9 +68,7 @@ MAX_FRAMES = 0xFF
 
 #: Frames are paced by the container's third byte, the vendor's own frame hold (roughly
 #: 23 ms per unit), so the catalogue's value is vendored verbatim and nothing is
-#: repeated on the wire. The field stays in ``effects.json`` so a future effect can be
-#: stretched without regenerating the containers.
-FRAME_REPEAT = 1
+#: repeated on the wire.
 
 #: Hold overrides, for effects the app does not play at the rate the asset asks for.
 #:
@@ -96,7 +94,6 @@ class Effect:
     kind: str
     colors: list[object] | None
     container: bytes
-    frame_repeat: int
     frame_hold: int
 
 
@@ -118,7 +115,7 @@ def _decode_container(blob: str) -> bytes | None:
 
 def _body_bytes(kind: int, frames: int) -> int:
     """Return roughly the ``/setD?`` body size an effect costs on the wire."""
-    container = 3 + frames * FRAME_REPEAT * FRAME_BYTES[kind]
+    container = 3 + frames * FRAME_BYTES[kind]
     return (container + 2) // 3 * 4 + BODY_OVERHEAD_BYTES
 
 
@@ -178,7 +175,6 @@ def _effect(entry: dict[str, object]) -> Effect | None:
         kind=KIND_NAME[kind],
         colors=_colors(entry) if kind == KIND_MASK else None,
         container=container,
-        frame_repeat=FRAME_REPEAT,
         frame_hold=APP_FRAME_HOLDS.get(name, container[2]),
     )
 
@@ -198,7 +194,6 @@ def _unique(effects: list[Effect]) -> list[Effect]:
                 effect.kind,
                 effect.colors,
                 effect.container,
-                effect.frame_repeat,
                 effect.frame_hold,
             )
         )
@@ -214,14 +209,19 @@ def build(catalogue: list[dict[str, object]]) -> dict[str, object]:
         "effects": [
             {
                 "name": effect.name,
-                "kind": effect.kind,
+                "layers": [
+                    {
+                        "kind": effect.kind,
+                        "frame_hold": effect.frame_hold,
+                        "frames": base64.b85encode(
+                            zlib.compress(effect.container, 9)
+                        ).decode("ascii"),
+                    }
+                ],
+                # Cloud previews carry no colour program, so the effect is painted by
+                # the library's flat template and names its colour in the slot list.
+                "templates": [],
                 "colors": effect.colors,
-                "template": None,  # cloud previews carry no colour program
-                "frame_repeat": effect.frame_repeat,
-                "frame_hold": effect.frame_hold,
-                "frames": base64.b85encode(zlib.compress(effect.container, 9)).decode(
-                    "ascii"
-                ),
             }
             for effect in _unique(effects)
         ],

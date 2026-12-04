@@ -48,28 +48,37 @@ the strip actually paint.
 The device is a frame sink, not an effect engine: it has no effect list to read back
 and its only built-in patterns are addressed by an opaque index. So the effects the
 `light` offers are the FINDPOP app's built-in library, vendored in
-`custom_components/findpop/effects.json` — **103 effects**, downscaled to the 21x21
-CL441 curtain. On a device that reports a different LED count the effect list is
-withheld, because a mask of the wrong size would light the wrong LEDs.
+`custom_components/findpop/effects.json` — **139 effects** (130 drawn as 1-bit masks, 8 as
+RGB24, one that mixes both), downscaled to the 21x21 CL441 curtain. On a device that
+reports a different LED count the effect list is withheld, because a mask of the wrong
+size would light the wrong LEDs.
 
-Each effect is a 1-bit mask animation *plus* a device-side colour program: the masks
-give the shapes, and the program (the `c` field of the packet) animates the colour.
-That pairing is why CountDown counts down in changing colours instead of painting one
-flat hue.
+An effect is a **stack of layers**, and each layer is a frame animation plus its own
+device-side colour program. The masks give the shapes and the programs (the `c` array of
+the packet) paint the colour, which is why CountDown counts down in changing colours and
+PartyHat's cone is pink over an orange band instead of one flat hue. Wreath is the stack
+that shows why layers matter: its first layer is the green ring and its second the red
+bow, and a packet with only the first draws a ring with no bow. Lollipop is a candy plus a
+stick, the US flag three colour bands.
 
-Selecting an effect pushes its whole animation as one `/setD?` packet — 1-bit masks
-with a colour slot list (56 bytes per frame), or RGB24 frames (1323 bytes each). The
-device loops it forever and takes its pace from the container's third byte, the
+The effect is sent with an **empty** colour slot list (`e.c = []`), which is what the app
+sends and what lets the programs paint: a slot list of our own overrides them, and one
+all-panel white slot played PartyHat — and every other static-palette effect — white.
+RGB24 layers carry their colour per pixel and need no program.
+
+Selecting an effect pushes its whole animation as one `/setD?` packet: one frame
+container per layer, 1-bit masks (56 bytes per frame) or RGB24 frames (1323 bytes each).
+The device loops it forever and takes its pace from each container's third byte, the
 **frame hold**, at roughly 23 ms per unit: a hold of 2 is about 50 ms per frame and 4
 about 95 ms, for both mask and RGB24 frames (measured on fw 2.1.13). Neither `ns` nor
 `dl` changes that.
 
 Each vendored effect keeps the frame count and hold the app plays it with, so it
 replays at the app's speed: CountDown is 108 frames at hold 2, about 5 seconds per
-loop. Nothing is repeated on the wire (`frame_repeat` is 1 everywhere), because a
-repeat costs the container's 255-frame count and the 200 KiB body while the hold
-stretches the same frames for free. An effect with more than 255 frames is subsampled
-with a compensating hold, which keeps the duration.
+loop. Nothing is repeated on the wire, because a repeat costs the container's 255-frame
+count and the 200 KiB body while the hold stretches the same frames for free. An effect
+with more than 255 frames is subsampled with a compensating hold, which keeps the
+duration.
 
 - **Brightness works on top of an effect** — the device dims frames.
 - **A color command stops the effect**: the integration cancels it first, since the
@@ -128,9 +137,10 @@ python3 scripts/build_effects.py --out custom_components/findpop/effects.json
   container also counts its frames in a single byte, so no effect can send more than
   **255 frames**. The vendored effects are checked against both limits by their
   generator, and none of them repeats frames, so neither limit is close.
-- Mask effects take their colour from a slot whose row set covers the panel, like the
-  colour path (`[0, 1, 2]`). With a narrower slot the device falls back to its own
-  palette, so the app's own masks animate through colours its data does not name.
+- Mask effects are sent with an empty colour slot list so their own colour program
+  paints; the device falls back to a flat colour only if a slot names one. A slot whose
+  row set does not cover the panel (`[0, 1, 2]`, like the colour path) is ignored, which
+  is why the app's diyParam slots (rows `[0,1,4]`, `[0,2]`) are not used here.
 - One platform is created: a single `light` entity. Sensors (mic sensitivity, uptime),
   diagnostics, and discovery are follow-up work.
 - The protocol is implemented for the CL441 on firmware 2.1.13. Other FindPop/KBD
@@ -162,7 +172,7 @@ uv pip install -r requirements_test.txt ruff mypy pytest-cov
 .venv/bin/mypy custom_components/findpop
 ```
 
-The tests mock `aiofindpop`, so no hardware is needed. Status: 37 tests, 100 % line
+The tests mock `aiofindpop`, so no hardware is needed. Status: 46 tests, 100 % line
 coverage, hassfest clean, ruff and mypy (strict) clean.
 
 ### Releases

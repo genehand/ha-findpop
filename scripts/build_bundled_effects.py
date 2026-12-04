@@ -78,10 +78,46 @@ REQUIREMENTS_RE = re.compile(
 STRING_RE = re.compile(r"'((?:[^'\\]|\\.)*)'")
 SLOT_RE = re.compile(r"'sourceString': '(\[\[.*?\])'")
 
+#: JS string escapes that can appear inside a bundle literal.
+_ESCAPES = {
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+    "b": "\b",
+    "f": "\f",
+    "v": "\v",
+    "0": "\0",
+    "\\": "\\",
+    "'": "'",
+    '"': '"',
+}
+_ESCAPE_RE = re.compile(r"\\(x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|.)", re.DOTALL)
+
+
+def _unescape(literal: str) -> str:
+    r"""Decode the JS string escapes in a literal taken out of the bundle.
+
+    It matters for the base64 payloads: the vendor's own tooling wraps some of them
+    with an escaped ``\\n`` in the middle of the string. A base64 decoder discards a
+    real newline but not the escape's ``n``, which is a valid base64 character, so the
+    literal decodes to garbage and the container looks corrupt (Wreath, Lollipop and
+    WitchHat each lost their first ``param.a`` this way).
+    """
+
+    def replace(match: re.Match[str]) -> str:
+        token = match.group(1)
+        if token[0] == "x" and len(token) == 3:
+            return chr(int(token[1:], 16))
+        if token[0] == "u" and len(token) == 5:
+            return chr(int(token[1:], 16))
+        return _ESCAPES.get(token, token)
+
+    return _ESCAPE_RE.sub(replace, literal)
+
 
 def _strings(literal: str) -> list[str]:
     """Return the string literals of a JS array literal, in order."""
-    return [value for value in STRING_RE.findall(literal) if value != "null"]
+    return [_unescape(value) for value in STRING_RE.findall(literal) if value != "null"]
 
 
 def _blocks(lines: list[str]) -> Iterable[dict[str, object]]:
@@ -157,32 +193,30 @@ def _entry(
     block: dict[str, object],
     param: dict[str, list[str]],
     seen: dict[str, int],
-    hold: int,
-    container: bytes,
-    *,
-    rgb: bool,
-    count: int,
-    width: int,
-    height: int,
-) -> dict[str, object]:
-    """Return one ``effects.json`` entry, named uniquely."""
-    templates = param.get("c") or []
+    layers: list[dict[str, object]],
+) -> dict[str, object] | None:
+    """Return one ``effects.json`` entry, named uniquely, or ``None`` if unusable.
+
+    ``param.a`` is a **stack of layers** and ``param.c`` one colour program per layer;
+    the app sends both as arrays and the device draws them together. Wreath is the
+    small case that proves it: its first container is the ring and its second the red
+    bow, and a packet carrying only the first paints a ring with no bow.
+
+    The programs are cut to one per layer. 56 bundle entries carry an extra program
+    with nothing to draw it (the app keeps alternatives there); sending one more block
+    than there are layers is untested on hardware, so it stays out.
+    """
+    templates = list(param.get("c") or [])
+    if len(templates) < len(layers):
+        return None
     name = str(block["name"])
     seen[name] = seen.get(name, 0) + 1
     if seen[name] > 1:
         name = f"{name} {seen[name]}"
-    if rgb:
-        packed = bytes((FRAME_TYPE_RGB, count, hold)) + container
-    else:
-        packed = bytes((FRAME_TYPE_MASK, count, hold)) + container
     return {
         "name": name,
-        "kind": "rgb" if rgb else "mask",
-        "colors": block["colors"],
-        "template": templates[0] if templates else None,
-        "frame_hold": hold,
-        "frame_repeat": 1,
-        "frames": base64.b85encode(zlib.compress(packed, 9)).decode("ascii"),
+        "layers": layers,
+        "templates": templates[: len(layers)],
     }
 
 
@@ -227,14 +261,17 @@ def _downscale(frames: list[set[int]], width: int, height: int) -> list[set[int]
     return scaled
 
 
+def _bits(frame: set[int]) -> bytes:
+    """Pack one frame's LED indices into a plane, least-significant bit first."""
+    plane = bytearray(MASK_FRAME_BYTES)
+    for led in frame:
+        plane[led // 8] |= 0x01 << (led % 8)
+    return bytes(plane)
+
+
 def _pack(frames: list[set[int]], hold: int) -> bytes:
     """Pack mask frames into a type 1 container for the 21x21 panel."""
-    planes = []
-    for frame in frames:
-        plane = bytearray(MASK_FRAME_BYTES)
-        for led in frame:
-            plane[led // 8] |= 0x01 << (led % 8)
-        planes.append(bytes(plane))
+    planes = [_bits(frame) for frame in frames]
     return bytes((FRAME_TYPE_MASK, len(planes), hold)) + b"".join(planes)
 
 
@@ -265,6 +302,48 @@ def _fit(frames: list[set[int]], hold: int) -> tuple[list[set[int]], int]:
     return kept, scaled
 
 
+def _layer(kind: str, hold: int, frames: list[object]) -> dict[str, object]:
+    """Return one layer record: its type, pacing byte and packed frames."""
+    header = FRAME_TYPE_RGB if kind == "rgb" else FRAME_TYPE_MASK
+    packed = bytes((header, len(frames), hold)) + b"".join(frames)  # type: ignore[arg-type]
+    return {
+        "kind": kind,
+        "frame_hold": hold,
+        "frames": base64.b85encode(zlib.compress(packed, 9)).decode("ascii"),
+    }
+
+
+def _mask_layer(container: bytes, width: int, height: int) -> dict[str, object] | None:
+    """Turn a type 1 container into a vendored mask layer."""
+    frames = _mask_frames(container, width, height)
+    if not frames:
+        return None
+    frames = _collapse(_downscale(frames, width, height))
+    if not any(frames):
+        return None
+    try:
+        frames, hold = _fit(frames, container[2])
+    except ValueError:
+        return None
+    planes = [_bits(frame) for frame in frames]
+    return _layer("mask", hold, planes)
+
+
+def _rgb_layer(container: bytes, width: int, height: int) -> dict[str, object] | None:
+    """Turn a type 5 container into a vendored RGB24 layer."""
+    frames = _rgb_frames(container, width, height)
+    if not frames or (width, height) != (PANEL_WIDTH, PANEL_HEIGHT):
+        return None
+    if len(set(frames)) == 1:
+        frames = frames[:1]
+    keep = -(-len(frames) // MAX_FRAMES)
+    frames = frames[::keep]
+    hold = container[2] * keep
+    if not 1 <= hold <= 0xFF:
+        return None
+    return _layer("rgb", hold, list(frames))
+
+
 def build(lines: list[str]) -> list[dict[str, object]]:
     """Turn the bundle into the effects ``effects.json`` carries."""
     effects: list[dict[str, object]] = []
@@ -277,53 +356,27 @@ def build(lines: list[str]) -> list[dict[str, object]]:
         width, height = geometry["width"], geometry["height"]
         if width != height or width not in SQUARE_PANELS:
             continue
-        entry = next(
-            (c for c in (_container(blob) for blob in param.get("a") or []) if c),
-            None,
-        )
-        if entry is None:
-            continue
-        if entry[0] == FRAME_TYPE_RGB:
-            frames_rgb = _rgb_frames(entry, width, height)
-            if (width, height) != (PANEL_WIDTH, PANEL_HEIGHT) or not frames_rgb:
+        layers: list[dict[str, object]] = []
+        for container in (_container(blob) for blob in param.get("a") or []):
+            if container is None:
                 continue
-            if len({frame for frame in frames_rgb}) == 1:
-                frames_rgb = frames_rgb[:1]
-            keep = -(-len(frames_rgb) // MAX_FRAMES)
-            frames_rgb = frames_rgb[::keep]
-            hold = entry[2] * keep
-            if not 1 <= hold <= 0xFF:
-                continue
-            effects.append(_entry(block, param, seen, hold, b"".join(frames_rgb),
-                                  rgb=True, count=len(frames_rgb), width=width,
-                                  height=height))
+            if container[0] == FRAME_TYPE_MASK:
+                layer = _mask_layer(container, width, height)
+            elif container[0] == FRAME_TYPE_RGB:
+                layer = _rgb_layer(container, width, height)
+            else:
+                layer = None
+            if layer is None:
+                # A stack with a hole would draw the wrong picture, so the whole
+                # effect is dropped rather than vendored half-complete.
+                layers = []
+                break
+            layers.append(layer)
+        if not layers:
             continue
-        if entry[0] != FRAME_TYPE_MASK:
-            continue
-        frames = _mask_frames(entry, width, height)
-        if not frames:
-            continue
-        frames = _collapse(_downscale(frames, width, height))
-        if not any(frames):
-            continue
-        try:
-            frames, hold = _fit(frames, entry[2])
-        except ValueError:
-            continue
-        packed = _pack(frames, hold)
-        effects.append(
-            _entry(
-                block,
-                param,
-                seen,
-                hold,
-                packed[3:],
-                rgb=False,
-                count=len(frames),
-                width=width,
-                height=height,
-            )
-        )
+        entry = _entry(block, param, seen, layers)
+        if entry is not None:
+            effects.append(entry)
     effects.sort(key=lambda effect: str(effect["name"]).casefold())
     return effects
 

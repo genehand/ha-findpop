@@ -4,6 +4,7 @@ import logging
 from typing import Any, override
 
 from aiofindpop import FindPopDevice
+from aiofindpop.commands import mask_container, mask_plane, rgb_container
 
 from homeassistant.components.light import (
     ATTR_BRIGHTNESS,
@@ -17,7 +18,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from .coordinator import FindPopConfigEntry, FindPopCoordinator
-from .effects import PANEL_LEDS, FindPopEffect, MaskEffect, load_effects
+from .effects import PANEL_LEDS, FindPopEffect, MaskLayer, load_effects
 from .entity import FindPopEntity
 
 _LOGGER = logging.getLogger(__name__)
@@ -137,22 +138,29 @@ class FindPopLight(FindPopEntity, LightEntity):
         self._attr_effect = None
 
     async def _async_apply_effect(self, effect: FindPopEffect) -> None:
-        """Push an effect's frames to the device."""
-        if isinstance(effect, MaskEffect):
-            await self._device.async_set_masks(
-                effect.frames,
-                colors=effect.colors,
-                frame_repeat=effect.frame_repeat,
-                frame_hold=effect.frame_hold,
-                template=effect.template,
+        """Push an effect's layers to the device in one packet.
+
+        Each layer becomes its own frame container, in drawing order, and the packet
+        carries the effect's colour programs (``c``) with an empty slot list so the
+        device runs them. Sending one layer of a stack is not a partial effect:
+        Wreath would be a ring with no bow. The pacing byte lives inside its layer's
+        container, which is why containers are built here rather than in the model.
+        """
+        containers = [
+            mask_container(
+                [mask_plane(frame, led_count=PANEL_LEDS) for frame in layer.frames],
+                frame_hold=layer.frame_hold,
             )
-        else:
-            await self._device.async_set_pixels(
-                effect.frames,
-                frame_repeat=effect.frame_repeat,
-                frame_hold=effect.frame_hold,
-                template=effect.template,
-            )
+            if isinstance(layer, MaskLayer)
+            else rgb_container(layer.frames, frame_hold=layer.frame_hold)
+            for layer in effect.layers
+        ]
+        await self._device.async_set_layers(
+            containers,
+            colors=effect.slots if effect.color_slots else None,
+            template=effect.template,
+            color_slots=effect.color_slots,
+        )
 
     @override
     async def async_turn_on(self, **kwargs: Any) -> None:
